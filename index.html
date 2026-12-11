@@ -219,6 +219,14 @@ div.item{cursor:default}
 .replay svg{width:24px;height:24px}
 .speak{display:flex;align-items:center;gap:10px;font-size:1.15rem;font-weight:700;color:var(--accent)}
 .speak svg{width:34px;height:34px;flex:none}
+.voice-answer{border-top:1px solid var(--line);padding-top:12px;display:grid;gap:8px;min-width:0}
+.voice-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.voice-actions svg{width:21px;height:21px;flex:none}
+.voice-privacy{margin:0;color:var(--ink-2);font-size:.85rem}
+.voice-result{display:grid;gap:4px;overflow-wrap:anywhere}
+.voice-result[hidden],.voice-actions [hidden]{display:none}
+.voice-result p{margin:0}
+.voice-result .p-good,.voice-result .p-pend{justify-self:start;white-space:normal}
 .locked{border:2px dashed var(--line);border-radius:var(--r);padding:16px 18px;color:var(--ink-2);display:flex;gap:12px;align-items:center;background:var(--surface-2)}
 .locked svg{width:26px;height:26px;flex:none}
 .opts{display:grid;grid-template-columns:repeat(var(--n,3),minmax(0,1fr));gap:12px}
@@ -736,11 +744,18 @@ const pp=a=>pill(a[0],a[1]);
 function pendings(){
   const out=[];
   state.records.forEach((r,ri)=>{const it=ITEMS[r.item];
-    const ty=(w,i)=>(r.typed||{})[w+':'+i]||'';
-    if(r.name1==='pending')out.push({ri,w:'name1',i:0,word:it.word,label:'初次命名',target:it.word,typed:ty('name1',0)});
-    r.feats.forEach((f,i)=>{if(f.oral==='pending')out.push({ri,w:'feat',i,word:it.word,label:'特徵 · '+FEATS[i].label+'（口語回答）',target:it.feats[FEATS[i].key].a,typed:ty('feat',i)});});
-    r.name2.attempts.forEach((a,i)=>{if(a.r==='pending')out.push({ri,w:'name2',i,word:it.word,label:'再次命名 · '+({oral:'無提示',cue:'首音提示後',model:'示範後跟讀'})[a.stage],target:it.word,typed:ty('name2',i)});});
-    r.ext.forEach((e,i)=>{if(e.oral==='pending')out.push({ri,w:'extO',i,word:it.word,label:'延伸 · '+LEVELS[i],target:it.ext[i].parts.join(''),typed:ty('extO',i)});if(e.rep==='pending')out.push({ri,w:'extR',i,word:it.word,label:'延伸 · '+LEVELS[i]+'（跟讀）',target:it.ext[i].parts.join(''),typed:ty('extR',i)});});
+    const add=(w,i,label,target)=>{
+      const key=w+':'+i;
+      out.push({ri,w,i,word:it.word,label,target,typed:r.typed?.[key],speech:r.speech?.[key]});
+    };
+    if(r.name1==='pending')add('name1',0,'初次命名',it.word);
+    r.feats.forEach((f,i)=>{if(f.oral==='pending')add('feat',i,'特徵 · '+FEATS[i].label+'（口語回答）',it.feats[FEATS[i].key].a);});
+    r.name2.attempts.forEach((a,i)=>{if(a.r==='pending')add('name2',i,'再次命名 · '+({oral:'無提示',cue:'首音提示後',model:'示範後跟讀'})[a.stage],it.word);});
+    r.ext.forEach((e,i)=>{
+      const target=it.ext[i].parts.join('');
+      if(e.oral==='pending')add('extO',i,'延伸 · '+LEVELS[i],target);
+      if(e.rep==='pending')add('extR',i,'延伸 · '+LEVELS[i]+'（跟讀）',target);
+    });
   });
   return out;
 }
@@ -1144,7 +1159,7 @@ function armTimer(){
 }
 function tick(){
   if(!T)return;const now=performance.now();
-  if(T.paused||T.hold||T.typing){T.last=now;return;}
+  if(T.paused||T.hold||T.typing||T.voice){T.last=now;return;}
   T.remain-=now-T.last;T.last=now;
   if(T.remain<=0){const k=T.kind;stopTimer();if(k==='oral')A.judge({r:'none'});else A.optTimeout();return;}
   paintTimer();
@@ -1156,7 +1171,7 @@ function paintTimer(){
   if(sec)sec.textContent=Math.ceil(T.remain/1000);
   if(bar)bar.style.width=pct;if(pb)pb.style.width=pct;
   if(bp)bp.textContent=T.paused?'繼續計時':'暫停計時';
-  const lab=document.getElementById('tLab');if(lab)lab.textContent=T.hold?(state.sub==='oral'?'讀題中':'朗讀中'):T.kind==='oral'?'口語等待':'選項等待';
+  const lab=document.getElementById('tLab');if(lab)lab.textContent=T.voice||(T.hold?(state.sub==='oral'?'讀題中':'朗讀中'):T.kind==='oral'?'口語等待':'選項等待');
 }
 
 /* ---------- 統一朗讀：香港粵語曉曼（zh-HK-HiuMaanNeural） ---------- */
@@ -3486,6 +3501,7 @@ function stopSpeak(){
 function speakNow(text,done){
   stopSpeak();
   if(!canSpeak(text)){if(done)done();return false;}
+  if(voiceAnswer?.mic)clearVoiceAnswer();
 
   let clearPlayback=()=>{};
   const cancel=()=>{clearTimeout(guard);clearPlayback();};
@@ -3669,6 +3685,107 @@ function startReveal(kind){
   else revealAndRead();
 }
 
+/* ---------- 廣東話語音輸入 ---------- */
+const SpeechInput=window.SpeechRecognition||window.webkitSpeechRecognition;
+const SPEECH_INPUT_ERRORS={
+  'not-allowed':'未能使用咪高峰。請喺瀏覽器允許咪高峰權限，再試一次。',
+  'service-not-allowed':'瀏覽器未能使用語音辨識服務。可以打字，或者由治療師判讀。',
+  'audio-capture':'搵唔到可用嘅咪高峰。請連接咪高峰，再試一次。',
+  'network':'連唔到瀏覽器嘅語音辨識服務。請重試，或者改用打字。',
+  'language-not-supported':'呢個瀏覽器嘅語音辨識服務未支援香港廣東話。可以用打字或者手動判讀。',
+  'start-timeout':'等唔到語音辨識開始。請檢查咪高峰權限，再試一次。',
+  'incomplete':'辨識未完成。請再講一次，或者改用打字。',
+  'no-speech':'未能辨識到答案。請撳「語音回答」再試一次。'
+};
+let voiceAnswer=null;
+const currentVoiceAnswer=()=>voiceAnswer?.key===stepKey()?voiceAnswer:null;
+
+function releaseSpeechInput(attempt,abort){
+  const mic=attempt.mic;
+  if(!mic)return;
+  attempt.mic=null;
+  clearTimeout(attempt.limit);
+  mic.onstart=mic.onresult=mic.onerror=mic.onend=null;
+  if(abort)try{mic.abort();}catch(e){}
+  try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch(e){}
+}
+function clearVoiceAnswer(){
+  if(!voiceAnswer)return;
+  const attempt=voiceAnswer;
+  voiceAnswer=null;
+  releaseSpeechInput(attempt,true);
+  paintVoiceAnswer();
+}
+function finishVoiceAnswer(attempt,abort=false,error=''){
+  if(currentVoiceAnswer()!==attempt||!attempt.mic)return;
+  releaseSpeechInput(attempt,abort);
+  if(!error&&!normAns(attempt.final))error='no-speech';
+  if(!error&&normAns(attempt.final)!==normAns(attempt.preview))error='incomplete';
+  if(error){
+    attempt.stage='error';
+    attempt.message=SPEECH_INPUT_ERRORS[error]||'未能完成語音辨識。請重試，或者改用打字。';
+  }else{
+    attempt.stage='result';
+    attempt.match=answerMatches(attempt.final);
+  }
+  paintVoiceAnswer();
+}
+function completeSpeechInput(attempt){
+  if(attempt.stage!=='listening')return;
+  attempt.stage='processing';
+  clearTimeout(attempt.limit);
+  attempt.limit=setTimeout(()=>finishVoiceAnswer(attempt,true),4000);
+  paintVoiceAnswer();
+  try{attempt.mic.stop();}catch(e){finishVoiceAnswer(attempt,true);}
+}
+function startVoiceAnswer(){
+  if(!SpeechInput||timerKind()!=='oral'||state.drawer||state.pendOpen)return;
+  const previous=currentVoiceAnswer();
+  if(previous?.mic){completeSpeechInput(previous);return;}
+  stopSpeak();
+  if(T)T.hold=false;
+  const attempt={key:stepKey(),stage:'starting',mic:null,final:'',preview:''};
+  voiceAnswer=attempt;
+  try{
+    const mic=attempt.mic=new SpeechInput();
+    mic.lang='zh-HK';
+    // 讓患者講完有停頓嘅句子，再合併各段確認咗嘅辨識文字。
+    mic.continuous=true;
+    mic.interimResults=true;
+    mic.maxAlternatives=1;
+    const active=()=>currentVoiceAnswer()===attempt&&attempt.mic===mic;
+    mic.onstart=()=>{
+      if(!active())return;
+      attempt.stage='listening';
+      clearTimeout(attempt.limit);
+      attempt.limit=setTimeout(()=>completeSpeechInput(attempt),Math.max(20,S.oralWait)*1000);
+      paintVoiceAnswer();
+    };
+    mic.onresult=event=>{
+      if(!active())return;
+      const results=Array.from(event.results);
+      const transcript=parts=>parts.map(part=>part[0]?.transcript||'').join(' ').trim();
+      attempt.final=transcript(results.filter(part=>part.isFinal));
+      attempt.preview=transcript(results);
+      paintVoiceAnswer();
+    };
+    mic.onerror=event=>finishVoiceAnswer(attempt,true,event.error||'unknown');
+    mic.onend=()=>finishVoiceAnswer(attempt);
+    attempt.limit=setTimeout(()=>finishVoiceAnswer(attempt,true,'start-timeout'),20000);
+    try{if(navigator.audioSession)navigator.audioSession.type='play-and-record';}catch(e){}
+    paintVoiceAnswer();
+    mic.start();
+  }catch(e){
+    if(attempt.mic){finishVoiceAnswer(attempt,true,e.name==='NotAllowedError'?'not-allowed':'unknown');return;}
+    attempt.stage='error';attempt.message='未能開啟語音辨識。可以打字，或者由治療師判讀。';
+    paintVoiceAnswer();
+  }
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='hidden'&&voiceAnswer?.mic)clearVoiceAnswer();
+});
+window.addEventListener('pagehide',clearVoiceAnswer);
+
 /* ---------- 流程 ---------- */
 function shuffle(a){a=a.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;}
 function enterItem(){state.phase='name1';state.sub='oral';state.fi=0;state.level=0;}
@@ -3685,6 +3802,7 @@ function enterName2(){
 function enterExt(l){if(l>S.maxLevel){rec().extMax=S.maxLevel;finishItem();return;}state.phase='ext';state.level=l;state.sub='oral';}
 function finishItem(){state.phase='done';const R=rec();R.done=true;if(R.extMax==null)R.extMax=S.maxLevel;saveProgress(); /* 每完成一個詞語自動儲存 */}
 function go(){
+  clearVoiceAnswer();
   revealSeq++;
   if(state.sub==='reveal'){
     stopSpeak();
@@ -3710,7 +3828,12 @@ const A={
     const r=d.r,R=rec(),it=item(),ph=state.phase,sub=state.sub;
     if(ph==='done'||(ph==='feat'&&sub!=='oral'))return;
     snap();state.flash=null;
-    if(d.typed){const k=typedKey();if(k){(R.typed||(R.typed={}))[k]=d.typed;}}
+    const answerKey=responseKey();
+    if(d.typed){(R.typed||(R.typed={}))[answerKey]=d.typed;}
+    else if(r==='pending'){
+      const spoken=currentVoiceAnswer();
+      if(spoken?.stage==='result')(R.speech||(R.speech={}))[answerKey]=spoken.final;
+    }
     if(ph==='name1'){
       R.name1=r;
       if(r==='correct'&&S.afterCorrect==='skip'){flash('good',`啱喇，係「${it.word}」。而家用佢嚟講多啲。`);enterExt(0);}
@@ -3761,9 +3884,9 @@ const A={
     if(state.qi+1<state.queue.length){snap();state.qi++;state.flash=null;enterItem();go();}
     else{stopTimer();stopSpeak();saveProgress();state.view='summary';render();}
   },
-  end(){stopTimer();stopSpeak();saveProgress();state.view='summary';render();},
+  end(){clearVoiceAnswer();stopTimer();stopSpeak();saveProgress();state.view='summary';render();},
   resume(){state.view='session';go();},
-  home(){stopTimer();stopSpeak();state.view='home';render();},
+  home(){clearVoiceAnswer();stopTimer();stopSpeak();state.view='home';render();},
   replay(){if(!speakText())return;armTimer();render();announce();},
   testVoice(){
     const timer=T;
@@ -3857,21 +3980,27 @@ const A={
   },
   resumeContinue(){const p=state.resume;state.resume=null;if(!p||!restoreProgress(p)){state.view='home';render();}},
   resumeRestart(){state.resume=null;state.records=[];state.queue=[];clearProgress();state.view='home';render();},
-  openPending(){state.pendOpen=true;if(T)T.paused=true;renderPend();paintTimer();},
+  openPending(){if(voiceAnswer?.mic)clearVoiceAnswer();state.pendOpen=true;if(T)T.paused=true;renderPend();paintTimer();},
   closePending(){state.pendOpen=false;if(T&&!state.drawer)T.paused=false;renderPend();render();},
   typeSubmit(){
     const el=document.getElementById('typeAns');if(!el)return;
     const text=el.value.trim();
     if(!text){el.focus();return;}
     if(T)T.typing=false;
-    A.judge({r:typedVerdict(text),typed:text});
+    A.judge({r:answerMatches(text)?'correct':'pending',typed:text});
+  },
+  voiceAnswer:startVoiceAnswer,
+  cancelVoiceAnswer:clearVoiceAnswer,
+  applyVoiceAnswer(){
+    const result=currentVoiceAnswer();
+    if(timerKind()==='oral'&&result?.stage==='result')A.judge({r:result.match?'correct':'pending'});
   },
   copy(){
     const t=summaryText();state.copyText=t;
     try{navigator.clipboard.writeText(t).then(()=>{const b=document.getElementById('btnCopy');if(b)b.textContent='已複製';}).catch(()=>{});}catch(e){}
     render();
   },
-  openSettings(){state.drawer=true;if(T)T.paused=true;renderDrawer();paintTimer();},
+  openSettings(){if(voiceAnswer?.mic)clearVoiceAnswer();state.drawer=true;if(T)T.paused=true;renderDrawer();paintTimer();},
   closeSettings(){state.drawer=false;panelLock=0;judgeLock=0;if(T)T.paused=false;renderDrawer();render();},
   set(d){const m=measureDrawer();let v=d.v;if(v==='true')v=true;else if(v==='false')v=false;else if(!isNaN(+v))v=+v;S[d.k]=v;saveS();applyScale();renderDrawer(m);},
   toggle(d){S[d.k]=!S[d.k];saveS();renderDrawer();},
@@ -3907,8 +4036,9 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&state.ed){A.closeEd
 
 /* ---------- 畫面 ---------- */
 const ICON_MUTE='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M17 9l5 6M22 9l-5 6"/></svg>';
-const voiceBtn=(id,cls)=>`<button class="btn ${cls} vtoggle" id="${id}" data-act="voiceToggle" aria-pressed="${S.voiceOn}" aria-label="語音${S.voiceOn?'已開啟，撳一下關閉':'已關閉，撳一下開啟'}">${S.voiceOn?ICON_SPEAK:ICON_MUTE}語音：${S.voiceOn?'開':'關'}</button>`;
+const voiceBtn=(id,cls)=>`<button class="btn ${cls} vtoggle" id="${id}" data-act="voiceToggle" aria-pressed="${S.voiceOn}" aria-label="播放聲音${S.voiceOn?'已開啟，撳一下關閉':'已關閉，撳一下開啟'}">${S.voiceOn?ICON_SPEAK:ICON_MUTE}聲音：${S.voiceOn?'開':'關'}</button>`;
 const ICON_SPEAK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
+const ICON_MIC='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>';
 const ICON_LOCK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
 const jy=t=>S.showJyut?`<span class="jy">${t}</span>`:'';
 
@@ -3966,7 +4096,7 @@ function renderHome(){
   <header><p class="eyebrow">原型測試版 · 示例內容</p><h1>粵語 SFA 訓練</h1>
   <p class="lede">語義特徵分析（Semantic Feature Analysis）命名訓練流程：由看圖命名開始，逐項分析六個語義特徵，再次命名，最後延伸到雙詞同句子。</p></header>
   ${storeNote()}
-  <p class="notice"><b>只供流程測試。</b>內置詞庫已配圖片；口語判讀由畫面底部嘅「模擬判讀」按鈕代替，唔會收音。請勿輸入或記錄真實患者資料。</p>
+  <p class="notice">開始練習後，撳「語音回答」，講完撳「完成辨識」。你亦可以打字回答，或者由治療師判讀。</p>
   <section><div class="wordsHead"><h2 class="sec-h">訓練詞語 <small>撳一下可以加入或剔除，已選 ${n} 個</small></h2>
   <form class="addword" id="addForm" autocomplete="off"><input id="newWord" type="text" maxlength="12" enterkeyhint="done" placeholder="新增詞語，例如：西瓜" aria-label="新增訓練詞語"><button type="submit" class="btn primary" id="btnAddWord">新增</button></form>
   ${state.addMsg?`<p class="addmsg ${state.addMsg.type}" id="addMsg" role="status">${escT(state.addMsg.text)}</p>`:''}
@@ -4005,7 +4135,41 @@ const ptimer=()=>(S.showPatientTimer&&S.autoTimer&&timerKind())?`<div class="pti
 
 const fbHTML=()=>state.flash&&state.phase!=='done'?`<span class="fb ${state.flash.type}" id="flash" role="status">${state.flash.text}</span>`:'';
 const tagrow=t=>`<div class="tagrow"><span class="tag">${t}</span>${fbHTML()}</div>`;
-const pnl=(...parts)=>`<div class="panel" id="panel">${parts.join('')}${ptimer()}</div>`;
+const pnl=(...parts)=>`<div class="panel" id="panel">${parts.join('')}${timerKind()==='oral'?voiceAnswerHTML():''}${ptimer()}</div>`;
+function voiceAnswerHTML(){
+  if(!SpeechInput)return '<p class="voice-privacy">呢個瀏覽器未提供語音辨識。可以用打字或者手動判讀。</p>';
+  return `<div class="voice-answer">
+    <div class="voice-actions"><button type="button" class="btn primary" id="btnVoiceAnswer" data-act="voiceAnswer" aria-describedby="voicePrivacy">${ICON_MIC}<span id="voiceActionLabel">語音回答</span></button><button type="button" class="btn" id="btnCancelVoice" data-act="cancelVoiceAnswer" hidden>取消</button><button type="button" class="btn" id="btnApplyVoice" data-act="applyVoiceAnswer" hidden></button></div>
+    <div class="voice-result" id="voiceAnswerResult" hidden><p id="voiceWords"></p><p id="voiceAnswerStatus" role="status" aria-live="polite"></p></div>
+    <p class="voice-privacy" id="voicePrivacy">廣東話辨識由瀏覽器處理，可能經網上服務。網站唔會儲存錄音，待覆核嘅辨識文字只留喺本機進度。</p>
+  </div>`;
+}
+function paintVoiceAnswer(){
+  const response=currentVoiceAnswer(),stage=response?.stage;
+  const capture=Boolean(response?.mic),result=stage==='result';
+  if(T){
+    const held=T.voice;
+    T.voice=capture?(stage==='processing'?'辨識緊':'語音輸入中'):result?'等候判讀':'';
+    if(held&&!T.voice)T.last=performance.now();
+    paintTimer();
+  }
+  const button=document.getElementById('btnVoiceAnswer');
+  if(!button)return;
+  button.disabled=stage==='starting'||stage==='processing';
+  document.getElementById('voiceActionLabel').textContent=stage==='listening'?'完成辨識':result?'再講一次':'語音回答';
+  document.getElementById('btnCancelVoice').hidden=!response||stage==='error';
+  const apply=document.getElementById('btnApplyVoice');
+  apply.hidden=!result;
+  apply.textContent=result&&response.match?'確認正確並繼續':'列為待覆核';
+  document.getElementById('voiceAnswerResult').hidden=!response;
+  const words=result?response.final:capture?response.preview:'';
+  document.getElementById('voiceWords').textContent=words?(result?'辨識到':'暫時辨識到')+'：「'+words+'」':'';
+  const status=document.getElementById('voiceAnswerStatus');
+  status.className=result?'pill '+(response.match?'p-good':'p-pend'):'';
+  const messages={starting:'等緊咪高峰開啟…',listening:'可以講喇。講完請撳「完成辨識」。',processing:'辨識緊，請等一等…',error:response?.message,result:response?.match?'同預設答案吻合':'同預設答案唔吻合。可以再講，或者由治療師判讀。'};
+  const message=messages[stage]||'';
+  if(status.textContent!==message)status.textContent=message;
+}
 const slotA=h=>`<div class="slotA">${h}</div>`;
 const slotB=h=>`<div class="slotB">${h}</div>`;
 function featureOptions(record,answer,stage){
@@ -4074,21 +4238,24 @@ const TYPE_EX={name:['電話','鉸剪','時鐘'],cat:['動物','文具','電器'
 function typeExample(){
   const ph=state.phase,it=item();
   const list=ph==='feat'?TYPE_EX[FEATS[state.fi].key]:ph==='ext'?TYPE_EX.ext[state.level]:TYPE_EX.name;
-  const bad=[it.word,...(it.alt?it.alt.split('、'):[]),...typedTargets()].map(normAns).filter(Boolean);
+  const bad=[it.word,...(it.alt?it.alt.split('、'):[]),...answerTargets()].map(normAns).filter(Boolean);
   const pick=list.find(x=>{const n=normAns(x);return !bad.some(b=>n.includes(b)||b.includes(n));})||list[0];
   return '例如：'+pick;
 }
-const normAns=t=>String(t||'').normalize('NFKC').replace(/[\s、，,。．.！!？?「」『』（）()：:；;·・\-—~～]/g,'').toLowerCase();
-function typedTargets(){
+const normAns=t=>String(t||'').normalize('NFKC').replace(/[\s\p{P}~]/gu,'').toLowerCase();
+function answerTargets(){
   const it=item(),ph=state.phase;
   if(ph==='name1'||ph==='name2')return [it.word].concat(it.alt?it.alt.split('、'):[]);
   if(ph==='feat')return [it.feats[FEATS[state.fi].key].a];
   if(ph==='ext')return [it.ext[state.level].parts.join('')];
   return [];
 }
-/* 打字答案同目標（或可接受答案）完全一樣就記「正確」；其他一律交「待覆核」，由治療師決定，唔會自動當錯 */
-function typedVerdict(text){const n=normAns(text);return typedTargets().some(t=>normAns(t)===n)?'correct':'pending';}
-function typedKey(){
+function answerMatches(text){const n=normAns(text);return Boolean(n)&&answerTargets().some(t=>normAns(t)===n);}
+function reviewResponse(response){
+  const text=response.speech||response.typed;
+  return text?`<span class="typed">${response.speech?'語音辨識':'患者打字'}：${escH(text)}</span>`:'';
+}
+function responseKey(){
   const ph=state.phase,R=rec();
   if(ph==='name1')return'name1:0';
   if(ph==='feat')return'feat:'+state.fi;
@@ -4127,8 +4294,8 @@ function judgeBar(){
   }
   const k=timerKind();
   const timer=!k?'<span class="timer">此步驟不計時</span>':!S.autoTimer?'<span class="timer">自動計時已關閉</span>':`<span class="timer"><span id="tLab">${k==='oral'?'口語等待':'選項等待'}</span><span class="tbar"><i id="tBar"></i></span><b id="tSec">${k==='oral'?S.oralWait:S.optWait}</b> 秒</span>`;
-  return `<aside class="judge" id="judge" aria-label="模擬判讀"><div class="wrap">
-  <div class="jrow"><span class="jlabel">模擬判讀 · 代替語音辨識</span><span class="jtarget">${target}</span>${timer}</div>
+  return `<aside class="judge" id="judge" aria-label="治療師判讀"><div class="wrap">
+  <div class="jrow"><span class="jlabel">治療師判讀</span><span class="jtarget">${target}</span>${timer}</div>
   ${note?`<p class="jnote" id="jNote">${note}</p>`:''}
   ${btns}
   <div class="jsub"><button class="jsm" id="btnUndo" data-act="undo" ${hist.length?'':'disabled'}>返回上一步</button>${k&&S.autoTimer?'<button class="jsm" id="btnPause" data-act="pause">暫停計時</button>':''}${ph==='feat'?'<button class="jsm" id="btnNA" data-act="na">此特徵不適用</button>':''}<button class="jsm pendbtn" id="pendCount" data-act="openPending">待覆核 ${pc} 項 · 查看</button></div>
@@ -4182,7 +4349,7 @@ function renderSummary(){
   <header><p class="eyebrow">原型測試版 · 示例資料</p><h1>課節摘要</h1></header>
   <div class="tiles"><div class="tile"><div class="n">${st.done}／${st.total}</div><div class="l">完成詞語</div></div><div class="tile"><div class="n">${st.n1}／${st.n1t}</div><div class="l">初次命名正確</div></div><div class="tile"><div class="n">${st.n2}／${st.n2t}</div><div class="l">再次命名成功（獨立或首音提示後）</div></div><div class="tile"><div class="n">${st.fo}／${st.ft}</div><div class="l">特徵口語正確（不計「不適用」）</div></div><div class="tile pend"><div class="n" id="pendTile">${st.pend}</div><div class="l">待覆核</div></div></div>
   <section><h2 class="sec-h">待覆核項目 <small>判讀不確定嘅口語回答，由治療師確認後先計分</small></h2>
-  <div class="review" id="reviewList">${pd.length?pd.map((p,n)=>`<div class="rv"><div class="t"><b>${p.word}</b> · ${p.label}<small>目標：${p.target}</small>${p.typed?`<span class="typed">患者打字：${escH(p.typed)}</span>`:''}</div><button class="btn sm" id="rvC${n}" data-act="review" data-ri="${p.ri}" data-w="${p.w}" data-i="${p.i}" data-v="correct">覆核為正確</button><button class="btn sm" id="rvX${n}" data-act="review" data-ri="${p.ri}" data-w="${p.w}" data-i="${p.i}" data-v="incorrect">覆核為不正確</button></div>`).join(''):'<p class="hint">冇待覆核項目。</p>'}</div></section>
+  <div class="review" id="reviewList">${pd.length?pd.map((p,n)=>`<div class="rv"><div class="t"><b>${p.word}</b> · ${p.label}<small>目標：${p.target}</small>${reviewResponse(p)}</div><button class="btn sm" id="rvC${n}" data-act="review" data-ri="${p.ri}" data-w="${p.w}" data-i="${p.i}" data-v="correct">覆核為正確</button><button class="btn sm" id="rvX${n}" data-act="review" data-ri="${p.ri}" data-w="${p.w}" data-i="${p.i}" data-v="incorrect">覆核為不正確</button></div>`).join(''):'<p class="hint">冇待覆核項目。</p>'}</div></section>
   <section><h2 class="sec-h">逐詞記錄</h2><div class="tablewrap"><table><thead><tr><th>詞語</th><th>初次命名</th>${FEATS.map(f=>`<th>${f.label}</th>`).join('')}<th>再次命名</th>${LEVELS.map(l=>`<th>${l}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>
   <p class="legend" style="margin-top:10px">${pill('good','口語正確')}自發講出 ${pill('cue','選項正確')}口語未答對，文字選項揀啱 ${pill('bad','示範')}需要示範答案 ${pill('na','不適用')}該特徵對此詞語不適用 ${pill('pend','待覆核')}判讀不確定</p></section>
   <div class="home-actions">${unfinished?'<button class="btn primary" id="btnResume" data-act="resume">返回繼續訓練</button>':''}<button class="btn" id="btnCopy" data-act="copy">複製文字摘要</button><button class="btn" id="btnHome" data-act="home">返回主頁</button></div>
@@ -4197,7 +4364,7 @@ function render(){
   const tIn=document.getElementById('typeAns'),tVal=tIn?tIn.value:'',tFoc=!!tIn&&document.activeElement===tIn,tStep=stepKey();
   const wIn=document.getElementById('newWord'),wVal=wIn?wIn.value:'',wFoc=!!wIn&&document.activeElement===wIn;
   app.innerHTML=state.view==='home'?renderHome():state.view==='session'?renderSession():state.view==='resume'?renderResume():renderSummary();
-  paintTimer();
+  paintVoiceAnswer();
   {const n=document.getElementById('newWord');if(n&&(wVal||wFoc)){n.value=wVal;if(wFoc)try{n.focus({preventScroll:true});}catch(e){}}}
   if(tVal&&stepKey()===tStep){const n=document.getElementById('typeAns');if(n){n.value=tVal;if(tFoc)try{n.focus({preventScroll:true});}catch(e){}}}
   /* 只有轉畫面或者轉步驟先郁位置；改設定、勾選、覆核都保持原位 */
@@ -4235,8 +4402,8 @@ function renderPend(){
   const pd=pendings();
   root.innerHTML=`<div class="scrim" data-act="closePending"><div class="drawer" role="dialog" aria-modal="true" aria-label="待覆核項目">
   <div class="dhead"><h2>待覆核項目（${pd.length}）</h2><button class="btn sm" id="btnClosePend" data-act="closePending">關閉</button></div>
-  <p class="rd">判讀唔確定、或者打字答案同目標唔完全一樣嘅回答。覆核後先計分；而家唔覆核，課節摘要入面都可以再做。打開呢個清單時會暫停計時。</p>
-  <div class="pendlist" id="pendList">${pd.length?pd.map((x,n)=>`<div class="rv"><div class="t"><b>${x.word}</b> · ${x.label}<small>目標：${x.target}</small>${x.typed?`<span class="typed">患者打字：${escH(x.typed)}</span>`:''}</div><div class="acts"><button class="btn sm" id="pdC${n}" data-act="review" data-ri="${x.ri}" data-w="${x.w}" data-i="${x.i}" data-v="correct">覆核為正確</button><button class="btn sm" id="pdX${n}" data-act="review" data-ri="${x.ri}" data-w="${x.w}" data-i="${x.i}" data-v="incorrect">覆核為不正確</button></div></div>`).join(''):'<p class="hint" id="pendEmpty">而家冇待覆核項目。</p>'}</div>
+  <p class="rd">判讀未確定嘅語音同打字答案。覆核後先計分；而家唔覆核，課節摘要入面都可以再做。打開呢個清單時會暫停計時。</p>
+  <div class="pendlist" id="pendList">${pd.length?pd.map((x,n)=>`<div class="rv"><div class="t"><b>${x.word}</b> · ${x.label}<small>目標：${x.target}</small>${reviewResponse(x)}</div><div class="acts"><button class="btn sm" id="pdC${n}" data-act="review" data-ri="${x.ri}" data-w="${x.w}" data-i="${x.i}" data-v="correct">覆核為正確</button><button class="btn sm" id="pdX${n}" data-act="review" data-ri="${x.ri}" data-w="${x.w}" data-i="${x.i}" data-v="incorrect">覆核為不正確</button></div></div>`).join(''):'<p class="hint" id="pendEmpty">而家冇待覆核項目。</p>'}</div>
   </div></div>`;
   const nd=root.querySelector('.drawer');if(nd)nd.scrollTop=top;
 }
@@ -4253,7 +4420,7 @@ function renderDrawer(pre){
   <div class="row"><div class="rl">文字選項等待時間</div><div class="rd">文字選項出現後等候揀選嘅時間。時間到會顯示答案作示範。</div>${stepper('optWait','秒')}</div>
   ${sw('speak','自動讀出問題','每次出現新問題時自動朗讀；讀完之後先開始計等待時間。')}
   ${sw('speakModel','自動讀出答案、首音節同示範','特徵答錯後讀出答案；再次命名答錯後讀出首個音節，再錯就讀出整個詞語；延伸練習答錯後讀出整個詞語、雙詞或句子。讀完先開始計等待時間。')}
-  ${sw('sfx','答題音效','揀選擇題時播放音效：揀啱係清脆上升音，揀錯係柔和下降音。右上角「語音：關」時亦會靜音。')}
+  ${sw('sfx','答題音效','揀選擇題時播放音效：揀啱係清脆上升音，揀錯係柔和下降音。右上角「聲音：關」時亦會靜音。')}
   <div class="row"><div class="rl">單音節詞嘅首音節提示</div><div class="rd">例如「杯」「遮」：首個音節即係成個詞，讀出嚟就等於直接示範答案。</div>${seg('monoCue',[['none','唔自動讀（由治療師示範聲母）'],['word','照讀出成個字']])}</div>
   <div class="row"><div class="rl">朗讀語音</div><div class="rd" id="voiceStatus">目前：${voiceStatus()}</div><div class="rd">提問、特徵答案、首音節同示範都用同一把香港粵語聲（曉曼）。未有錄音嘅自訂內容需要瀏覽器提供曉曼語音，亦可由治療師口頭示範。</div><div class="rl" style="margin-top:6px">朗讀速度</div>${seg('speakRate',[[0.75,'慢'],[0.9,'稍慢'],[1,'正常']])}<div><button class="btn sm" id="btnTestVoice" data-act="testVoice">試聽「呢個係乜嘢？」</button></div></div>
   ${sw('autoTimer','自動計時','關閉後唔會自動記錄「無反應」，全部由治療師手動判讀。')}
