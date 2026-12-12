@@ -226,7 +226,7 @@ div.item{cursor:default}
 .voice-result{display:grid;gap:4px;overflow-wrap:anywhere}
 .voice-result[hidden],.voice-actions [hidden]{display:none}
 .voice-result p{margin:0}
-.voice-result .p-good,.voice-result .p-pend{justify-self:start;white-space:normal}
+.voice-result .pill{justify-self:start;white-space:normal}
 .locked{border:2px dashed var(--line);border-radius:var(--r);padding:16px 18px;color:var(--ink-2);display:flex;gap:12px;align-items:center;background:var(--surface-2)}
 .locked svg{width:26px;height:26px;flex:none}
 .opts{display:grid;grid-template-columns:repeat(var(--n,3),minmax(0,1fr));gap:12px}
@@ -3609,6 +3609,7 @@ function speakText(){
 /* read the question aloud; the response timer starts only after reading ends */
 const stepKey=()=>[state.view,state.qi,state.phase,state.fi,state.sub,state.level].join('|');
 function announce(){
+  if(currentVoiceAnswer()?.stage==='result')return;
   const t=speakText();
   if(!canSpeak(t)){stopSpeak();return;}
   const myT=T;if(myT)myT.hold=true;paintTimer();
@@ -3687,6 +3688,8 @@ function startReveal(kind){
 
 /* ---------- 廣東話語音輸入 ---------- */
 const SpeechInput=window.SpeechRecognition||window.webkitSpeechRecognition;
+const VOICE_PAUSE_MS=2000;
+const VOICE_FEEDBACK_MS=900;
 const SPEECH_INPUT_ERRORS={
   'not-allowed':'未能使用咪高峰。請喺瀏覽器允許咪高峰權限，再試一次。',
   'service-not-allowed':'瀏覽器未能使用語音辨識服務。可以打字，或者由治療師判讀。',
@@ -3705,7 +3708,8 @@ function releaseSpeechInput(attempt,abort){
   if(!mic)return;
   attempt.mic=null;
   clearTimeout(attempt.limit);
-  mic.onstart=mic.onresult=mic.onerror=mic.onend=null;
+  clearTimeout(attempt.quiet);
+  mic.onstart=mic.onspeechstart=mic.onspeechend=mic.onresult=mic.onerror=mic.onend=null;
   if(abort)try{mic.abort();}catch(e){}
   try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch(e){}
 }
@@ -3713,27 +3717,34 @@ function clearVoiceAnswer(){
   if(!voiceAnswer)return;
   const attempt=voiceAnswer;
   voiceAnswer=null;
+  clearTimeout(attempt.advance);
   releaseSpeechInput(attempt,true);
   paintVoiceAnswer();
 }
 function finishVoiceAnswer(attempt,abort=false,error=''){
   if(currentVoiceAnswer()!==attempt||!attempt.mic)return;
   releaseSpeechInput(attempt,abort);
-  if(!error&&!normAns(attempt.final))error='no-speech';
-  if(!error&&normAns(attempt.final)!==normAns(attempt.preview))error='incomplete';
+  const final=normAns(attempt.final);
+  if(!error&&!final)error='no-speech';
+  if(!error&&final!==normAns(attempt.preview))error='incomplete';
   if(error){
     attempt.stage='error';
     attempt.message=SPEECH_INPUT_ERRORS[error]||'未能完成語音辨識。請重試，或者改用打字。';
   }else{
     attempt.stage='result';
     attempt.match=answerMatches(attempt.final);
+    const sound=playSfx(attempt.match?'good':'bad');
+    attempt.advance=setTimeout(()=>{
+      if(currentVoiceAnswer()===attempt)A.judge({r:attempt.match?'correct':'incorrect'});
+    },Math.max(sound,VOICE_FEEDBACK_MS));
   }
   paintVoiceAnswer();
 }
 function completeSpeechInput(attempt){
-  if(attempt.stage!=='listening')return;
+  if(currentVoiceAnswer()!==attempt||attempt.stage!=='listening')return;
   attempt.stage='processing';
   clearTimeout(attempt.limit);
+  clearTimeout(attempt.quiet);
   attempt.limit=setTimeout(()=>finishVoiceAnswer(attempt,true),4000);
   paintVoiceAnswer();
   try{attempt.mic.stop();}catch(e){finishVoiceAnswer(attempt,true);}
@@ -3741,7 +3752,7 @@ function completeSpeechInput(attempt){
 function startVoiceAnswer(){
   if(!SpeechInput||timerKind()!=='oral'||state.drawer||state.pendOpen)return;
   const previous=currentVoiceAnswer();
-  if(previous?.mic){completeSpeechInput(previous);return;}
+  if(previous&&previous.stage!=='error')return;
   stopSpeak();
   if(T)T.hold=false;
   const attempt={key:stepKey(),stage:'starting',mic:null,final:'',preview:''};
@@ -3754,6 +3765,10 @@ function startVoiceAnswer(){
     mic.interimResults=true;
     mic.maxAlternatives=1;
     const active=()=>currentVoiceAnswer()===attempt&&attempt.mic===mic;
+    const trackPause=shouldFinish=>{
+      clearTimeout(attempt.quiet);
+      if(shouldFinish&&attempt.stage==='listening')attempt.quiet=setTimeout(()=>completeSpeechInput(attempt),VOICE_PAUSE_MS);
+    };
     mic.onstart=()=>{
       if(!active())return;
       attempt.stage='listening';
@@ -3761,12 +3776,16 @@ function startVoiceAnswer(){
       attempt.limit=setTimeout(()=>completeSpeechInput(attempt),Math.max(20,S.oralWait)*1000);
       paintVoiceAnswer();
     };
+    mic.onspeechstart=()=>{if(active()){attempt.speechEnded=false;trackPause(false);}};
+    mic.onspeechend=()=>{if(active()){attempt.speechEnded=true;trackPause(true);}};
     mic.onresult=event=>{
       if(!active())return;
       const results=Array.from(event.results);
       const transcript=parts=>parts.map(part=>part[0]?.transcript||'').join(' ').trim();
       attempt.final=transcript(results.filter(part=>part.isFinal));
       attempt.preview=transcript(results);
+      // 有啲瀏覽器只提供最終文字，亦用呢個訊號等埋下一段說話。
+      trackPause(attempt.speechEnded||Boolean(attempt.final&&attempt.final===attempt.preview));
       paintVoiceAnswer();
     };
     mic.onerror=event=>finishVoiceAnswer(attempt,true,event.error||'unknown');
@@ -3887,7 +3906,7 @@ const A={
   end(){clearVoiceAnswer();stopTimer();stopSpeak();saveProgress();state.view='summary';render();},
   resume(){state.view='session';go();},
   home(){clearVoiceAnswer();stopTimer();stopSpeak();state.view='home';render();},
-  replay(){if(!speakText())return;armTimer();render();announce();},
+  replay(){if(!speakText()||currentVoiceAnswer()?.stage==='result')return;armTimer();render();announce();},
   testVoice(){
     const timer=T;
     speakNow('呢個係乜嘢？',()=>{
@@ -3991,10 +4010,6 @@ const A={
   },
   voiceAnswer:startVoiceAnswer,
   cancelVoiceAnswer:clearVoiceAnswer,
-  applyVoiceAnswer(){
-    const result=currentVoiceAnswer();
-    if(timerKind()==='oral'&&result?.stage==='result')A.judge({r:result.match?'correct':'pending'});
-  },
   copy(){
     const t=summaryText();state.copyText=t;
     try{navigator.clipboard.writeText(t).then(()=>{const b=document.getElementById('btnCopy');if(b)b.textContent='已複製';}).catch(()=>{});}catch(e){}
@@ -4096,7 +4111,7 @@ function renderHome(){
   <header><p class="eyebrow">原型測試版 · 示例內容</p><h1>粵語 SFA 訓練</h1>
   <p class="lede">語義特徵分析（Semantic Feature Analysis）命名訓練流程：由看圖命名開始，逐項分析六個語義特徵，再次命名，最後延伸到雙詞同句子。</p></header>
   ${storeNote()}
-  <p class="notice">開始練習後，撳「語音回答」，講完撳「完成辨識」。你亦可以打字回答，或者由治療師判讀。</p>
+  <p class="notice">開始練習後，撳「語音回答」再講。講完稍等，網站會自動判讀同播放答題音效。你亦可以打字回答，或者由治療師判讀。</p>
   <section><div class="wordsHead"><h2 class="sec-h">訓練詞語 <small>撳一下可以加入或剔除，已選 ${n} 個</small></h2>
   <form class="addword" id="addForm" autocomplete="off"><input id="newWord" type="text" maxlength="12" enterkeyhint="done" placeholder="新增詞語，例如：西瓜" aria-label="新增訓練詞語"><button type="submit" class="btn primary" id="btnAddWord">新增</button></form>
   ${state.addMsg?`<p class="addmsg ${state.addMsg.type}" id="addMsg" role="status">${escT(state.addMsg.text)}</p>`:''}
@@ -4139,7 +4154,7 @@ const pnl=(...parts)=>`<div class="panel" id="panel">${parts.join('')}${timerKin
 function voiceAnswerHTML(){
   if(!SpeechInput)return '<p class="voice-privacy">呢個瀏覽器未提供語音辨識。可以用打字或者手動判讀。</p>';
   return `<div class="voice-answer">
-    <div class="voice-actions"><button type="button" class="btn primary" id="btnVoiceAnswer" data-act="voiceAnswer" aria-describedby="voicePrivacy">${ICON_MIC}<span id="voiceActionLabel">語音回答</span></button><button type="button" class="btn" id="btnCancelVoice" data-act="cancelVoiceAnswer" hidden>取消</button><button type="button" class="btn" id="btnApplyVoice" data-act="applyVoiceAnswer" hidden></button></div>
+    <div class="voice-actions"><button type="button" class="btn primary" id="btnVoiceAnswer" data-act="voiceAnswer" aria-describedby="voicePrivacy">${ICON_MIC}<span id="voiceActionLabel">語音回答</span></button><button type="button" class="btn" id="btnCancelVoice" data-act="cancelVoiceAnswer" hidden>取消</button></div>
     <div class="voice-result" id="voiceAnswerResult" hidden><p id="voiceWords"></p><p id="voiceAnswerStatus" role="status" aria-live="polite"></p></div>
     <p class="voice-privacy" id="voicePrivacy">廣東話辨識由瀏覽器處理，可能經網上服務。網站唔會儲存錄音，待覆核嘅辨識文字只留喺本機進度。</p>
   </div>`;
@@ -4149,24 +4164,23 @@ function paintVoiceAnswer(){
   const capture=Boolean(response?.mic),result=stage==='result';
   if(T){
     const held=T.voice;
-    T.voice=capture?(stage==='processing'?'辨識緊':'語音輸入中'):result?'等候判讀':'';
+    T.voice=capture?(stage==='processing'?'辨識緊':'語音輸入中'):result?'答題結果':'';
     if(held&&!T.voice)T.last=performance.now();
     paintTimer();
   }
   const button=document.getElementById('btnVoiceAnswer');
   if(!button)return;
-  button.disabled=stage==='starting'||stage==='processing';
-  document.getElementById('voiceActionLabel').textContent=stage==='listening'?'完成辨識':result?'再講一次':'語音回答';
-  document.getElementById('btnCancelVoice').hidden=!response||stage==='error';
-  const apply=document.getElementById('btnApplyVoice');
-  apply.hidden=!result;
-  apply.textContent=result&&response.match?'確認正確並繼續':'列為待覆核';
+  button.disabled=capture||result;
+  document.getElementById('voiceActionLabel').textContent=stage==='listening'?'聽緊…':'語音回答';
+  document.getElementById('btnCancelVoice').hidden=!capture;
+  const replay=document.getElementById('btnReplay');
+  if(replay)replay.disabled=result;
   document.getElementById('voiceAnswerResult').hidden=!response;
   const words=result?response.final:capture?response.preview:'';
   document.getElementById('voiceWords').textContent=words?(result?'辨識到':'暫時辨識到')+'：「'+words+'」':'';
   const status=document.getElementById('voiceAnswerStatus');
-  status.className=result?'pill '+(response.match?'p-good':'p-pend'):'';
-  const messages={starting:'等緊咪高峰開啟…',listening:'可以講喇。講完請撳「完成辨識」。',processing:'辨識緊，請等一等…',error:response?.message,result:response?.match?'同預設答案吻合':'同預設答案唔吻合。可以再講，或者由治療師判讀。'};
+  status.className=result?'pill '+(response.match?'p-good':'p-bad'):'';
+  const messages={starting:'等緊咪高峰開啟…',listening:'可以講喇，講完會自動辨識。',processing:'辨識緊，請等一等…',error:response?.message,result:response?.match?'同預設答案吻合':'同預設答案唔吻合'};
   const message=messages[stage]||'';
   if(status.textContent!==message)status.textContent=message;
 }
@@ -4420,7 +4434,7 @@ function renderDrawer(pre){
   <div class="row"><div class="rl">文字選項等待時間</div><div class="rd">文字選項出現後等候揀選嘅時間。時間到會顯示答案作示範。</div>${stepper('optWait','秒')}</div>
   ${sw('speak','自動讀出問題','每次出現新問題時自動朗讀；讀完之後先開始計等待時間。')}
   ${sw('speakModel','自動讀出答案、首音節同示範','特徵答錯後讀出答案；再次命名答錯後讀出首個音節，再錯就讀出整個詞語；延伸練習答錯後讀出整個詞語、雙詞或句子。讀完先開始計等待時間。')}
-  ${sw('sfx','答題音效','揀選擇題時播放音效：揀啱係清脆上升音，揀錯係柔和下降音。右上角「聲音：關」時亦會靜音。')}
+  ${sw('sfx','答題音效','語音回答同選擇題都會播放音效。答啱係清脆上升音，答錯係柔和下降音。右上角「聲音：關」時亦會靜音。')}
   <div class="row"><div class="rl">單音節詞嘅首音節提示</div><div class="rd">例如「杯」「遮」：首個音節即係成個詞，讀出嚟就等於直接示範答案。</div>${seg('monoCue',[['none','唔自動讀（由治療師示範聲母）'],['word','照讀出成個字']])}</div>
   <div class="row"><div class="rl">朗讀語音</div><div class="rd" id="voiceStatus">目前：${voiceStatus()}</div><div class="rd">提問、特徵答案、首音節同示範都用同一把香港粵語聲（曉曼）。未有錄音嘅自訂內容需要瀏覽器提供曉曼語音，亦可由治療師口頭示範。</div><div class="rl" style="margin-top:6px">朗讀速度</div>${seg('speakRate',[[0.75,'慢'],[0.9,'稍慢'],[1,'正常']])}<div><button class="btn sm" id="btnTestVoice" data-act="testVoice">試聽「呢個係乜嘢？」</button></div></div>
   ${sw('autoTimer','自動計時','關閉後唔會自動記錄「無反應」，全部由治療師手動判讀。')}
